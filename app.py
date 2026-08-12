@@ -1,395 +1,611 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
-import seaborn as sns
-from scipy import stats
-from sklearn.linear_model import LinearRegression
-import warnings
-warnings.filterwarnings('ignore')
+from collections import defaultdict
 
-# Configuración de la página
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+
+UP = (-1, 0)
+DOWN = (1, 0)
+LEFT = (0, -1)
+RIGHT = (0, 1)
+
+ACTION_NAMES = {
+    UP: "Arriba",
+    DOWN: "Abajo",
+    LEFT: "Izquierda",
+    RIGHT: "Derecha",
+}
+
+ARROWS = {
+    UP: "↑",
+    DOWN: "↓",
+    LEFT: "←",
+    RIGHT: "→",
+}
+
+
+class WarehouseMDP:
+    def __init__(
+        self,
+        living_reward=-1.0,
+        gamma=0.9,
+        normal_forward_prob=0.9,
+        slippery_forward_prob=0.6,
+    ):
+        self.height = 5
+        self.width = 6
+
+        self.start = (0, 0)
+        self.walls = {(0, 3), (1, 1), (2, 4), (4, 2)}
+        self.slippery_states = {(1, 2), (2, 1), (3, 3)}
+
+        self.terminal_states = {
+            (0, 5): 10.0,
+            (2, 2): 2.0,
+            (3, 5): -10.0,
+        }
+
+        self.danger_states = {
+            (1, 4): -3.0,
+            (4, 1): -3.0,
+        }
+
+        self.living_reward = float(living_reward)
+        self.gamma = float(gamma)
+        self.normal_forward_prob = float(normal_forward_prob)
+        self.slippery_forward_prob = float(slippery_forward_prob)
+        self.actions = [UP, DOWN, LEFT, RIGHT]
+
+    def is_valid_state(self, state):
+        row, col = state
+        inside_grid = 0 <= row < self.height and 0 <= col < self.width
+        return inside_grid and state not in self.walls
+
+    def states(self):
+        return [
+            (row, col)
+            for row in range(self.height)
+            for col in range(self.width)
+            if self.is_valid_state((row, col))
+        ]
+
+    def is_terminal(self, state):
+        return state in self.terminal_states
+
+    def get_reward(self, state):
+        if state in self.terminal_states:
+            return self.terminal_states[state]
+        if state in self.danger_states:
+            return self.danger_states[state]
+        return self.living_reward
+
+    def get_transition_probs(self, state, action):
+        if self.is_terminal(state):
+            return [(state, 1.0)]
+
+        forward_prob = (
+            self.slippery_forward_prob
+            if state in self.slippery_states
+            else self.normal_forward_prob
+        )
+        side_prob = (1.0 - forward_prob) / 2.0
+
+        transitions = [
+            (action, forward_prob),
+            (turn_left(action), side_prob),
+            (turn_right(action), side_prob),
+        ]
+
+        probabilities = defaultdict(float)
+        for movement, probability in transitions:
+            next_state = move(state, movement)
+            if not self.is_valid_state(next_state):
+                next_state = state
+            probabilities[next_state] += probability
+
+        return list(probabilities.items())
+
+
+def turn_left(action):
+    row_delta, col_delta = action
+    return (-col_delta, row_delta)
+
+
+def turn_right(action):
+    row_delta, col_delta = action
+    return (col_delta, -row_delta)
+
+
+def move(state, action):
+    return (state[0] + action[0], state[1] + action[1])
+
+
+def expected_next_value(grid, state, action, values):
+    return sum(
+        probability * values[next_state]
+        for next_state, probability in grid.get_transition_probs(state, action)
+    )
+
+
+def best_action(grid, state, values):
+    return max(
+        grid.actions,
+        key=lambda action: expected_next_value(grid, state, action, values),
+    )
+
+
+def value_iteration(grid, threshold=1e-4, max_iter=10_000):
+    values = {state: 0.0 for state in grid.states()}
+
+    for iteration in range(1, max_iter + 1):
+        delta = 0.0
+        new_values = values.copy()
+
+        for state in grid.states():
+            if grid.is_terminal(state):
+                new_values[state] = grid.get_reward(state)
+            else:
+                action_values = [
+                    expected_next_value(grid, state, action, values)
+                    for action in grid.actions
+                ]
+                new_values[state] = grid.get_reward(state) + grid.gamma * max(action_values)
+
+            delta = max(delta, abs(new_values[state] - values[state]))
+
+        values = new_values
+        if delta < threshold:
+            return values, iteration
+
+    return values, max_iter
+
+
+def extract_policy(grid, values):
+    return {
+        state: best_action(grid, state, values)
+        for state in grid.states()
+        if not grid.is_terminal(state)
+    }
+
+
+def policy_evaluation(grid, policy, threshold=1e-4, max_iter=10_000):
+    values = {state: 0.0 for state in grid.states()}
+
+    for iteration in range(1, max_iter + 1):
+        delta = 0.0
+        new_values = values.copy()
+
+        for state in grid.states():
+            if grid.is_terminal(state):
+                new_values[state] = grid.get_reward(state)
+            else:
+                action = policy[state]
+                expected_value = expected_next_value(grid, state, action, values)
+                new_values[state] = grid.get_reward(state) + grid.gamma * expected_value
+
+            delta = max(delta, abs(new_values[state] - values[state]))
+
+        values = new_values
+        if delta < threshold:
+            return values, iteration
+
+    return values, max_iter
+
+
+def policy_improvement(grid, values):
+    return extract_policy(grid, values)
+
+
+def policy_iteration(grid, threshold=1e-4, max_iter=100):
+    policy = {
+        state: RIGHT
+        for state in grid.states()
+        if not grid.is_terminal(state)
+    }
+    history = []
+
+    for iteration in range(1, max_iter + 1):
+        values, eval_iterations = policy_evaluation(grid, policy, threshold)
+        new_policy = policy_improvement(grid, values)
+        changes = sum(
+            policy[state] != new_policy[state]
+            for state in policy
+        )
+        history.append(
+            {
+                "iteracion": iteration,
+                "iteraciones_evaluacion": eval_iterations,
+                "cambios_politica": changes,
+            }
+        )
+
+        policy = new_policy
+        if changes == 0:
+            return policy, values, history
+
+    return policy, values, history
+
+
+def validate_transition_distributions(grid):
+    for state in grid.states():
+        for action in grid.actions:
+            total = sum(probability for _, probability in grid.get_transition_probs(state, action))
+            if not np.isclose(total, 1.0):
+                return False, state, action, total
+    return True, None, None, 1.0
+
+
+def cell_label(grid, state, values=None, policy=None):
+    if state in grid.walls:
+        return "PARED"
+    if state == grid.start:
+        prefix = "START"
+    elif state in grid.terminal_states:
+        prefix = f"Terminal {grid.get_reward(state):+.0f}"
+    elif state in grid.danger_states:
+        prefix = "-3"
+    elif state in grid.slippery_states:
+        prefix = "Resbaloso"
+    else:
+        prefix = "Normal"
+
+    details = []
+    if values is not None:
+        details.append(f"V={values[state]:+.2f}")
+    if policy is not None and state in policy:
+        details.append(ARROWS[policy[state]])
+
+    return prefix if not details else f"{prefix}<br>{' | '.join(details)}"
+
+
+def grid_dataframe(grid, values=None, policy=None):
+    return pd.DataFrame(
+        [
+            [
+                cell_label(grid, (row, col), values, policy)
+                for col in range(grid.width)
+            ]
+            for row in range(grid.height)
+        ],
+        index=[f"fila {row}" for row in range(grid.height)],
+        columns=[f"col {col}" for col in range(grid.width)],
+    )
+
+
+def values_dataframe(grid, values):
+    return pd.DataFrame(
+        [
+            {
+                "estado": state,
+                "tipo": state_type(grid, state),
+                "recompensa R(s)": grid.get_reward(state),
+                "valor V(s)": values[state],
+            }
+            for state in grid.states()
+        ]
+    )
+
+
+def policy_dataframe(grid, policy, values):
+    rows = []
+    for state in grid.states():
+        rows.append(
+            {
+                "estado": state,
+                "tipo": state_type(grid, state),
+                "recompensa R(s)": grid.get_reward(state),
+                "valor V(s)": values[state],
+                "accion optima": "Terminal" if grid.is_terminal(state) else ACTION_NAMES[policy[state]],
+                "simbolo": "T" if grid.is_terminal(state) else ARROWS[policy[state]],
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def transition_dataframe(grid, state, action):
+    return pd.DataFrame(
+        [
+            {
+                "estado siguiente": next_state,
+                "probabilidad": probability,
+                "recompensa R(s')": grid.get_reward(next_state),
+                "tipo": state_type(grid, next_state),
+            }
+            for next_state, probability in grid.get_transition_probs(state, action)
+        ]
+    )
+
+
+def state_type(grid, state):
+    if state in grid.walls:
+        return "pared"
+    if state == grid.start:
+        return "inicio"
+    if state in grid.terminal_states:
+        return "terminal"
+    if state in grid.danger_states:
+        return "peligro no terminal"
+    if state in grid.slippery_states:
+        return "piso resbaloso"
+    return "normal"
+
+
+def find_living_reward_switch(base_gamma, slippery_forward_prob):
+    rewards = np.linspace(-3.0, 0.5, 351)
+    previous_action = None
+    switches = []
+
+    for reward in rewards:
+        grid = WarehouseMDP(
+            living_reward=reward,
+            gamma=base_gamma,
+            slippery_forward_prob=slippery_forward_prob,
+        )
+        values, _ = value_iteration(grid)
+        policy = extract_policy(grid, values)
+        action = policy[grid.start]
+
+        if previous_action is not None and action != previous_action:
+            switches.append((reward, previous_action, action))
+        previous_action = action
+
+    return switches
+
+
+def render_grid_html(grid, values, policy):
+    rows = []
+    for row in range(grid.height):
+        cells = []
+        for col in range(grid.width):
+            state = (row, col)
+            css_class = css_class_for_state(grid, state)
+            label = cell_label(grid, state, values, policy)
+            cells.append(f"<td class='{css_class}'>{label}</td>")
+        rows.append(f"<tr>{''.join(cells)}</tr>")
+    return f"<table class='warehouse-grid'>{''.join(rows)}</table>"
+
+
+def css_class_for_state(grid, state):
+    if state in grid.walls:
+        return "wall"
+    if state == grid.start:
+        return "start"
+    if state in grid.terminal_states and grid.get_reward(state) > 0:
+        return "terminal-good"
+    if state in grid.terminal_states:
+        return "terminal-bad"
+    if state in grid.danger_states:
+        return "danger"
+    if state in grid.slippery_states:
+        return "slippery"
+    return "normal"
+
+
 st.set_page_config(
-    page_title="IA Ejemplo 1 - Análisis Estadístico",
-    page_icon="🤖",
+    page_title="Warehouse MDP",
+    page_icon="📦",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
-# Configurar estilo
-sns.set_style("darkgrid")
-plt.rcParams['figure.figsize'] = (12, 6)
+st.title("Robot de entregas en un almacén")
+st.caption("MDP resuelto con Value Iteration y Policy Iteration")
 
-# Título principal
-st.title("🤖 Análisis Estadístico Tradicional - Simulación de Ventas")
+with st.sidebar:
+    st.header("Parametros")
+    living_reward = st.slider(
+        "Costo por paso R(s)",
+        min_value=-3.0,
+        max_value=0.5,
+        value=-1.0,
+        step=0.1,
+    )
+    gamma = st.slider("Gamma", min_value=0.50, max_value=0.99, value=0.90, step=0.01)
+    slippery_forward_prob = st.slider(
+        "Probabilidad de avanzar en piso resbaloso",
+        min_value=0.30,
+        max_value=0.90,
+        value=0.60,
+        step=0.05,
+    )
+    threshold = st.number_input(
+        "Theta",
+        min_value=1e-8,
+        max_value=1e-2,
+        value=1e-4,
+        format="%.8f",
+    )
 
-# Barra lateral
-st.sidebar.header("⚙️ Configuración")
-usuario_nombre = st.sidebar.text_input("¿Cuál es tu nombre?", placeholder="Juan")
-periodo_meses = st.sidebar.slider("Período de análisis (meses):", 6, 60, 24)
-semilla = st.sidebar.checkbox("Usar semilla fija (reproducible)", value=True)
+grid = WarehouseMDP(
+    living_reward=living_reward,
+    gamma=gamma,
+    slippery_forward_prob=slippery_forward_prob,
+)
 
-# Generar datos simulados
-if semilla:
-    np.random.seed(42)
+valid, bad_state, bad_action, total = validate_transition_distributions(grid)
+values_vi, iterations_vi = value_iteration(grid, threshold=threshold)
+policy_vi = extract_policy(grid, values_vi)
+policy_pi, values_pi, history = policy_iteration(grid, threshold=threshold)
+same_policy = policy_vi == policy_pi
+
+metric_1, metric_2, metric_3, metric_4 = st.columns(4)
+metric_1.metric("Estados transitables", len(grid.states()))
+metric_2.metric("Value Iteration", f"{iterations_vi} iteraciones")
+metric_3.metric("Policy Iteration", f"{len(history)} mejoras")
+metric_4.metric("Politicas iguales", "Si" if same_policy else "No")
+
+if valid:
+    st.success("Todas las distribuciones de transicion T(s,a,.) suman 1.")
 else:
-    np.random.seed(None)
+    st.error(
+        f"La transicion falla en estado {bad_state}, accion {ACTION_NAMES[bad_action]}: suma {total:.6f}."
+    )
 
-# Crear datos simulados
-meses = pd.date_range(start='2024-01-01', periods=periodo_meses, freq='M')
-mes_num = np.arange(1, periodo_meses + 1)
+if not same_policy:
+    st.warning("Los algoritmos no devolvieron la misma politica con los parametros actuales.")
 
-# Simulación de ventas con tendencia y ruido
-ventas_base = 5000 + mes_num * 150
-ventas = ventas_base + np.random.normal(0, 800, periodo_meses)
-ventas = np.maximum(ventas, 1000)  # Asegurar valores positivos
-
-# Simulación de gastos correlacionados con ventas
-gastos = 3000 + ventas * 0.45 + np.random.normal(0, 400, periodo_meses)
-gastos = np.maximum(gastos, 500)
-
-# Calcular ganancia
-ganancia = ventas - gastos
-
-# Crear DataFrame
-df = pd.DataFrame({
-    'Fecha': meses,
-    'Mes': meses.strftime('%b %Y'),
-    'Ventas': ventas.round(2),
-    'Gastos': gastos.round(2),
-    'Ganancia': ganancia.round(2),
-    'Mes_Num': mes_num
-})
-
-# Contenido principal
-st.markdown("---")
-st.header("📊 Datos de Simulación")
-
-# Saludo personalizado
-if usuario_nombre:
-    st.success(f"¡Hola {usuario_nombre}! 👋 Aquí está tu análisis estadístico")
-else:
-    st.info("Por favor, ingresa tu nombre en la barra lateral")
-
-# Mostrar datos
-st.subheader("Base de Datos Simulada")
-st.dataframe(df, use_container_width=True, hide_index=True)
-
-st.markdown("---")
-
-# ANÁLISIS ESTADÍSTICO DESCRIPTIVO
-st.header("📈 Análisis Estadístico Descriptivo")
-
-col1, col2, col3 = st.columns(3)
-
-with col1:
-    st.subheader("Ventas")
-    st.metric("Promedio", f"${df['Ventas'].mean():,.2f}")
-    st.metric("Desv. Estándar", f"${df['Ventas'].std():,.2f}")
-    st.metric("Mínimo", f"${df['Ventas'].min():,.2f}")
-    st.metric("Máximo", f"${df['Ventas'].max():,.2f}")
-
-with col2:
-    st.subheader("Gastos")
-    st.metric("Promedio", f"${df['Gastos'].mean():,.2f}")
-    st.metric("Desv. Estándar", f"${df['Gastos'].std():,.2f}")
-    st.metric("Mínimo", f"${df['Gastos'].min():,.2f}")
-    st.metric("Máximo", f"${df['Gastos'].max():,.2f}")
-
-with col3:
-    st.subheader("Ganancia")
-    st.metric("Promedio", f"${df['Ganancia'].mean():,.2f}")
-    st.metric("Desv. Estándar", f"${df['Ganancia'].std():,.2f}")
-    st.metric("Mínimo", f"${df['Ganancia'].min():,.2f}")
-    st.metric("Máximo", f"${df['Ganancia'].max():,.2f}")
-
-st.markdown("---")
-
-# ESTADÍSTICAS RESUMIDAS
-st.subheader("📋 Tabla de Estadísticas")
-estadisticas = pd.DataFrame({
-    'Métrica': ['Media', 'Mediana', 'Desv. Estándar', 'Varianza', 'Asimetría', 'Curtosis', 'Rango'],
-    'Ventas': [
-        df['Ventas'].mean(),
-        df['Ventas'].median(),
-        df['Ventas'].std(),
-        df['Ventas'].var(),
-        stats.skew(df['Ventas']),
-        stats.kurtosis(df['Ventas']),
-        df['Ventas'].max() - df['Ventas'].min()
-    ],
-    'Gastos': [
-        df['Gastos'].mean(),
-        df['Gastos'].median(),
-        df['Gastos'].std(),
-        df['Gastos'].var(),
-        stats.skew(df['Gastos']),
-        stats.kurtosis(df['Gastos']),
-        df['Gastos'].max() - df['Gastos'].min()
-    ],
-    'Ganancia': [
-        df['Ganancia'].mean(),
-        df['Ganancia'].median(),
-        df['Ganancia'].std(),
-        df['Ganancia'].var(),
-        stats.skew(df['Ganancia']),
-        stats.kurtosis(df['Ganancia']),
-        df['Ganancia'].max() - df['Ganancia'].min()
+tab_map, tab_tables, tab_transitions, tab_experiments, tab_answers = st.tabs(
+    [
+        "Mapa y politica",
+        "Valores",
+        "Transiciones",
+        "Experimentos",
+        "Interpretacion",
     ]
-})
+)
 
-st.dataframe(estadisticas.round(2), use_container_width=True, hide_index=True)
+with tab_map:
+    st.subheader("Mapa del almacen")
+    st.markdown(
+        """
+        <style>
+        table.warehouse-grid {
+            width: 100%;
+            border-collapse: collapse;
+            table-layout: fixed;
+        }
+        table.warehouse-grid td {
+            border: 1px solid #8a8f98;
+            height: 92px;
+            text-align: center;
+            vertical-align: middle;
+            font-weight: 650;
+            line-height: 1.25;
+        }
+        .wall { background: #475569; color: white; }
+        .start { background: #dbeafe; color: #1e3a8a; }
+        .terminal-good { background: #dcfce7; color: #166534; }
+        .terminal-bad { background: #fee2e2; color: #991b1b; }
+        .danger { background: #ffedd5; color: #9a3412; }
+        .slippery { background: #fef3c7; color: #92400e; }
+        .normal { background: #f8fafc; color: #334155; }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown(render_grid_html(grid, values_vi, policy_vi), unsafe_allow_html=True)
 
-st.markdown("---")
+    col_a, col_b = st.columns(2)
+    with col_a:
+        st.write("Politica por Value Iteration")
+        st.dataframe(
+            grid_dataframe(grid, values_vi, policy_vi),
+            use_container_width=True,
+            hide_index=False,
+        )
+    with col_b:
+        st.write("Politica por Policy Iteration")
+        st.dataframe(
+            grid_dataframe(grid, values_pi, policy_pi),
+            use_container_width=True,
+            hide_index=False,
+        )
 
-# VISUALIZACIONES
-st.header("📊 Visualizaciones")
+with tab_tables:
+    st.subheader("Tabla de valores y acciones optimas")
+    st.dataframe(
+        policy_dataframe(grid, policy_vi, values_vi).style.format(
+            {"recompensa R(s)": "{:+.2f}", "valor V(s)": "{:+.4f}"}
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(["Series Temporales", "Distribuciones", "Correlación", "Regresión", "Box Plot"])
+    st.subheader("Historia de Policy Iteration")
+    st.dataframe(pd.DataFrame(history), use_container_width=True, hide_index=True)
 
-with tab1:
-    st.subheader("Series Temporales de Ventas, Gastos y Ganancia")
-    fig, ax = plt.subplots(figsize=(14, 6))
-    ax.plot(df['Fecha'], df['Ventas'], marker='o', label='Ventas', linewidth=2, markersize=4)
-    ax.plot(df['Fecha'], df['Gastos'], marker='s', label='Gastos', linewidth=2, markersize=4)
-    ax.plot(df['Fecha'], df['Ganancia'], marker='^', label='Ganancia', linewidth=2, markersize=4)
-    ax.set_xlabel('Fecha', fontsize=11)
-    ax.set_ylabel('Cantidad ($)', fontsize=11)
-    ax.legend(fontsize=10)
-    ax.grid(True, alpha=0.3)
-    plt.xticks(rotation=45)
-    plt.tight_layout()
-    st.pyplot(fig)
+with tab_transitions:
+    st.subheader("Inspeccion de T(s,a,s')")
+    col_state, col_action = st.columns(2)
+    with col_state:
+        state = st.selectbox(
+            "Estado actual",
+            options=grid.states(),
+            index=grid.states().index(grid.start),
+            format_func=lambda item: f"{item} - {state_type(grid, item)}",
+        )
+    with col_action:
+        action = st.selectbox(
+            "Accion",
+            options=grid.actions,
+            format_func=lambda item: f"{ARROWS[item]} {ACTION_NAMES[item]}",
+        )
+    st.dataframe(
+        transition_dataframe(grid, state, action).style.format(
+            {"probabilidad": "{:.3f}", "recompensa R(s')": "{:+.2f}"}
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
 
-with tab2:
-    st.subheader("Distribuciones de Probabilidad")
-    col1, col2, col3 = st.columns(3)
-    
-    with col1:
-        fig, ax = plt.subplots(figsize=(8, 5))
-        ax.hist(df['Ventas'], bins=15, color='skyblue', edgecolor='black', alpha=0.7)
-        ax.axvline(df['Ventas'].mean(), color='red', linestyle='--', linewidth=2, label=f'Media: ${df["Ventas"].mean():,.0f}')
-        ax.set_xlabel('Ventas ($)', fontsize=10)
-        ax.set_ylabel('Frecuencia', fontsize=10)
-        ax.set_title('Distribución de Ventas', fontsize=11, fontweight='bold')
-        ax.legend()
-        st.pyplot(fig)
-    
-    with col2:
-        fig, ax = plt.subplots(figsize=(8, 5))
-        ax.hist(df['Gastos'], bins=15, color='lightcoral', edgecolor='black', alpha=0.7)
-        ax.axvline(df['Gastos'].mean(), color='darkred', linestyle='--', linewidth=2, label=f'Media: ${df["Gastos"].mean():,.0f}')
-        ax.set_xlabel('Gastos ($)', fontsize=10)
-        ax.set_ylabel('Frecuencia', fontsize=10)
-        ax.set_title('Distribución de Gastos', fontsize=11, fontweight='bold')
-        ax.legend()
-        st.pyplot(fig)
-    
-    with col3:
-        fig, ax = plt.subplots(figsize=(8, 5))
-        ax.hist(df['Ganancia'], bins=15, color='lightgreen', edgecolor='black', alpha=0.7)
-        ax.axvline(df['Ganancia'].mean(), color='darkgreen', linestyle='--', linewidth=2, label=f'Media: ${df["Ganancia"].mean():,.0f}')
-        ax.set_xlabel('Ganancia ($)', fontsize=10)
-        ax.set_ylabel('Frecuencia', fontsize=10)
-        ax.set_title('Distribución de Ganancia', fontsize=11, fontweight='bold')
-        ax.legend()
-        st.pyplot(fig)
+with tab_experiments:
+    st.subheader("Experimentos del laboratorio")
+    exp_a = WarehouseMDP(living_reward=-0.1, gamma=0.9, slippery_forward_prob=0.6)
+    exp_a_values, _ = value_iteration(exp_a)
+    exp_a_policy = extract_policy(exp_a, exp_a_values)
 
-with tab3:
-    st.subheader("Matriz de Correlación")
-    fig, ax = plt.subplots(figsize=(10, 8))
-    corr_matrix = df[['Ventas', 'Gastos', 'Ganancia']].corr()
-    sns.heatmap(corr_matrix, annot=True, fmt='.3f', cmap='coolwarm', center=0, 
-                square=True, ax=ax, cbar_kws={'label': 'Correlación'}, vmin=-1, vmax=1)
-    ax.set_title('Matriz de Correlación de Pearson', fontsize=12, fontweight='bold', pad=20)
-    plt.tight_layout()
-    st.pyplot(fig)
-    
-    st.subheader("Análisis de Correlación Detallado")
-    corr_ventas_gastos = df['Ventas'].corr(df['Gastos'])
-    corr_ventas_ganancia = df['Ventas'].corr(df['Ganancia'])
-    corr_gastos_ganancia = df['Gastos'].corr(df['Ganancia'])
-    
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        st.metric("Ventas ↔ Gastos", f"{corr_ventas_gastos:.4f}")
-    with col2:
-        st.metric("Ventas ↔ Ganancia", f"{corr_ventas_ganancia:.4f}")
-    with col3:
-        st.metric("Gastos ↔ Ganancia", f"{corr_gastos_ganancia:.4f}")
+    exp_b = WarehouseMDP(living_reward=-1.0, gamma=0.9, slippery_forward_prob=0.4)
+    exp_b_values, _ = value_iteration(exp_b)
+    exp_b_policy = extract_policy(exp_b, exp_b_values)
 
-with tab4:
-    st.subheader("Análisis de Regresión Lineal: Ventas vs Tiempo")
-    
-    # Regresión lineal
-    X = df[['Mes_Num']].values
-    y = df['Ventas'].values
-    
-    modelo = LinearRegression()
-    modelo.fit(X, y)
-    y_pred = modelo.predict(X)
-    
-    # Calcular R²
-    r2 = modelo.score(X, y)
-    pendiente = modelo.coef_[0]
-    intercepto = modelo.intercept_
-    
-    # Graficar
-    fig, ax = plt.subplots(figsize=(12, 6))
-    ax.scatter(df['Mes_Num'], df['Ventas'], color='blue', s=50, alpha=0.6, label='Datos observados')
-    ax.plot(df['Mes_Num'], y_pred, color='red', linewidth=2, label=f'Línea de regresión (R² = {r2:.4f})')
-    ax.set_xlabel('Mes', fontsize=11)
-    ax.set_ylabel('Ventas ($)', fontsize=11)
-    ax.set_title('Regresión Lineal: Ventas vs Tiempo', fontsize=12, fontweight='bold')
-    ax.legend(fontsize=10)
-    ax.grid(True, alpha=0.3)
-    plt.tight_layout()
-    st.pyplot(fig)
-    
-    st.subheader("Parámetros del Modelo de Regresión")
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        st.metric("Pendiente", f"${pendiente:,.2f}/mes")
-    with col2:
-        st.metric("Intercepto", f"${intercepto:,.2f}")
-    with col3:
-        st.metric("R² (Bondad de Ajuste)", f"{r2:.4f}")
-    
-    st.info(f"📊 Ecuación: Ventas = ${intercepto:,.2f} + ${pendiente:,.2f} × Mes")
-    st.info(f"💡 Interpretación: En promedio, las ventas aumentan ${pendiente:,.2f} cada mes")
+    exp_c = WarehouseMDP(living_reward=-1.0, gamma=0.99, slippery_forward_prob=0.6)
+    exp_c_values, _ = value_iteration(exp_c)
+    exp_c_policy = extract_policy(exp_c, exp_c_values)
 
-with tab5:
-    st.subheader("Gráficos de Caja (Box Plot)")
-    col1, col2 = st.columns(2)
-    
-    with col1:
-        fig, ax = plt.subplots(figsize=(8, 6))
-        box_data = [df['Ventas'], df['Gastos'], df['Ganancia']]
-        bp = ax.boxplot(box_data, labels=['Ventas', 'Gastos', 'Ganancia'], patch_artist=True)
-        for patch, color in zip(bp['boxes'], ['skyblue', 'lightcoral', 'lightgreen']):
-            patch.set_facecolor(color)
-        ax.set_ylabel('Cantidad ($)', fontsize=11)
-        ax.set_title('Distribución por Cuartiles', fontsize=12, fontweight='bold')
-        ax.grid(True, alpha=0.3, axis='y')
-        plt.tight_layout()
-        st.pyplot(fig)
-    
-    with col2:
-        st.subheader("Resumen de Cuartiles")
-        cuartiles = pd.DataFrame({
-            'Métrica': ['Mínimo (Q0)', 'Q1 (25%)', 'Mediana (Q2)', 'Q3 (75%)', 'Máximo (Q4)', 'RIC'],
-            'Ventas': [
-                df['Ventas'].min(),
-                df['Ventas'].quantile(0.25),
-                df['Ventas'].quantile(0.50),
-                df['Ventas'].quantile(0.75),
-                df['Ventas'].max(),
-                df['Ventas'].quantile(0.75) - df['Ventas'].quantile(0.25)
-            ],
-            'Gastos': [
-                df['Gastos'].min(),
-                df['Gastos'].quantile(0.25),
-                df['Gastos'].quantile(0.50),
-                df['Gastos'].quantile(0.75),
-                df['Gastos'].max(),
-                df['Gastos'].quantile(0.75) - df['Gastos'].quantile(0.25)
-            ],
-            'Ganancia': [
-                df['Ganancia'].min(),
-                df['Ganancia'].quantile(0.25),
-                df['Ganancia'].quantile(0.50),
-                df['Ganancia'].quantile(0.75),
-                df['Ganancia'].max(),
-                df['Ganancia'].quantile(0.75) - df['Ganancia'].quantile(0.25)
-            ]
-        })
-        st.dataframe(cuartiles.round(2), use_container_width=True, hide_index=True)
+    col_a, col_b, col_c = st.columns(3)
+    with col_a:
+        st.write("A: living_reward = -0.1")
+        st.metric("Accion desde START", ACTION_NAMES[exp_a_policy[exp_a.start]])
+        st.dataframe(grid_dataframe(exp_a, exp_a_values, exp_a_policy), use_container_width=True)
+    with col_b:
+        st.write("B: piso resbaloso 0.40")
+        st.metric("Accion desde START", ACTION_NAMES[exp_b_policy[exp_b.start]])
+        st.dataframe(grid_dataframe(exp_b, exp_b_values, exp_b_policy), use_container_width=True)
+    with col_c:
+        st.write("C: gamma = 0.99")
+        st.metric("Accion desde START", ACTION_NAMES[exp_c_policy[exp_c.start]])
+        st.dataframe(grid_dataframe(exp_c, exp_c_values, exp_c_policy), use_container_width=True)
 
-st.markdown("---")
-
-# PRUEBAS ESTADÍSTICAS
-st.header("🧪 Pruebas Estadísticas")
-
-tab1, tab2, tab3 = st.tabs(["Normalidad", "T-Test", "ANOVA"])
-
-with tab1:
-    st.subheader("Prueba de Normalidad (Shapiro-Wilk)")
-    
-    # Realizar pruebas
-    stat_ventas, p_ventas = stats.shapiro(df['Ventas'])
-    stat_gastos, p_gastos = stats.shapiro(df['Gastos'])
-    stat_ganancia, p_ganancia = stats.shapiro(df['Ganancia'])
-    
-    col1, col2, col3 = st.columns(3)
-    
-    with col1:
-        st.metric("Ventas - p-value", f"{p_ventas:.6f}")
-        if p_ventas > 0.05:
-            st.success("✅ Distribución normal (p > 0.05)")
-        else:
-            st.warning("⚠️ No es normal (p < 0.05)")
-    
-    with col2:
-        st.metric("Gastos - p-value", f"{p_gastos:.6f}")
-        if p_gastos > 0.05:
-            st.success("✅ Distribución normal (p > 0.05)")
-        else:
-            st.warning("⚠️ No es normal (p < 0.05)")
-    
-    with col3:
-        st.metric("Ganancia - p-value", f"{p_ganancia:.6f}")
-        if p_ganancia > 0.05:
-            st.success("✅ Distribución normal (p > 0.05)")
-        else:
-            st.warning("⚠️ No es normal (p < 0.05)")
-
-with tab2:
-    st.subheader("Prueba T de Student: Ventas vs Gastos")
-    
-    t_stat, p_value = stats.ttest_rel(df['Ventas'], df['Gastos'])
-    
-    col1, col2 = st.columns(2)
-    with col1:
-        st.metric("T-Statistic", f"{t_stat:.4f}")
-    with col2:
-        st.metric("P-value", f"{p_value:.6f}")
-    
-    if p_value < 0.05:
-        st.error(f"❌ Existe diferencia significativa entre Ventas y Gastos (p = {p_value:.6f})")
+    switches = find_living_reward_switch(gamma, slippery_forward_prob)
+    if switches:
+        switch_rows = [
+            {
+                "living_reward aproximado": reward,
+                "accion anterior": ACTION_NAMES[old],
+                "accion nueva": ACTION_NAMES[new],
+            }
+            for reward, old, new in switches
+        ]
+        st.write("Cambios aproximados de politica desde START")
+        st.dataframe(
+            pd.DataFrame(switch_rows).style.format({"living_reward aproximado": "{:+.2f}"}),
+            use_container_width=True,
+            hide_index=True,
+        )
     else:
-        st.success(f"✅ No hay diferencia significativa entre Ventas y Gastos (p = {p_value:.6f})")
+        st.info("No aparece un cambio de accion inicial en el rango explorado [-3.0, 0.5].")
 
-with tab3:
-    st.subheader("ANOVA: Ventas por Trimestre")
-    
-    # Dividir en trimestres
-    df['Trimestre'] = pd.cut(df['Mes_Num'], bins=[-1, 3, 6, 9, 12, 15, 18, 21, 24], 
-                              labels=['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8'])
-    
-    trimestres = df['Trimestre'].unique()
-    grupos = [df[df['Trimestre'] == t]['Ventas'].values for t in trimestres if pd.notna(t)]
-    
-    if len(grupos) > 1:
-        f_stat, p_value_anova = stats.f_oneway(*grupos)
-        
-        col1, col2 = st.columns(2)
-        with col1:
-            st.metric("F-Statistic", f"{f_stat:.4f}")
-        with col2:
-            st.metric("P-value", f"{p_value_anova:.6f}")
-        
-        if p_value_anova < 0.05:
-            st.error(f"❌ Existen diferencias significativas entre trimestres (p = {p_value_anova:.6f})")
-        else:
-            st.success(f"✅ No hay diferencias significativas entre trimestres (p = {p_value_anova:.6f})")
+with tab_answers:
+    start_action = ACTION_NAMES[policy_vi[grid.start]]
+    st.subheader("Respuestas guia")
+    st.markdown(
+        f"""
+        1. Desde START la accion optima inicial es **{start_action}**. Con los parametros base,
+        el robot prefiere llegar a la recompensa terminal que maximiza el retorno esperado,
+        no simplemente a la recompensa nominal mas grande.
 
-st.markdown("---")
+        2. Una recompensa menor puede ser optima cuando esta mas cerca, es mas segura o evita
+        acumular muchos costos por paso y riesgos de transicion.
 
-# Pie de página
-st.markdown("""
-    <div style='text-align: center; color: gray; padding: 20px;'>
-        <p>Análisis Estadístico Tradicional con Simulación de Datos</p>
-        <p>Desarrollado con ❤️ usando Streamlit</p>
-        <p>© 2026 - IA Ejemplo 1</p>
-    </div>
-""", unsafe_allow_html=True)
+        3. El piso resbaloso cambia decisiones en estados donde una desviacion puede acercar al robot
+        a paredes, peligros o terminales negativos. Por eso T(s,a,s') depende del estado actual.
+
+        4. El costo por paso `-1` penaliza rutas largas. Con menos costo por paso, el robot puede
+        volverse mas paciente y aceptar caminos mas largos hacia `+10`.
+
+        5. T(s,a,s') no usa probabilidades iguales para todos los estados porque los estados normales
+        avanzan con probabilidad `0.90`, mientras los resbalosos usan la probabilidad configurada
+        y reparten el resto entre desviaciones laterales.
+        """
+    )
